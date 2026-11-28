@@ -107,6 +107,15 @@ type Config struct {
 	Models     map[string]ModelConfig `json:"models,omitempty"`
 	Autoswitch AutoswitchConfig       `json:"autoswitch,omitempty"`
 	Builds     map[string]BuildConfig `json:"builds,omitempty"`
+	Runtime    string                 `json:"runtime,omitempty"` // "docker" or "native"; default native on macOS, docker elsewhere
+	Native     NativeConfig           `json:"native,omitempty"`
+}
+
+func (c Config) runtimeMode() string {
+	if c.Runtime == "" {
+		return defaultRuntime()
+	}
+	return c.Runtime
 }
 
 // BuildConfig describes a llama.cpp (or fork) build made by `llmctl build`.
@@ -145,6 +154,14 @@ func validNetworkMode(m string) bool {
 	return m == netNone || m == netInternal || m == netBridge
 }
 
+// defaultDockerGPU: containers on macOS (Docker Desktop) can't use the GPU.
+func defaultDockerGPU() string {
+	if runtime.GOOS == "darwin" {
+		return "none"
+	}
+	return "nvidia"
+}
+
 func defaultHFCacheDir() string {
 	if d := os.Getenv("LLAMA_CACHE"); d != "" {
 		return d
@@ -158,7 +175,7 @@ func defaultConfig() Config {
 		Docker: DockerConfig{
 			Bin:        "docker",
 			Image:      defaultDockerImage,
-			GPU:        "nvidia",
+			GPU:        defaultDockerGPU(),
 			HFCacheDir: defaultHFCacheDir(),
 			Network:    netNone,
 			PidsLimit:  defaultPidsLimit,
@@ -422,8 +439,11 @@ type Instance struct {
 	AutoUnload      bool     `json:"auto_unload,omitempty"`
 	EstimatedVramMB int      `json:"estimated_vram_mb,omitempty"`
 	LastUsedAt      int64    `json:"last_used_at,omitempty"`
-	Build           string   `json:"build,omitempty"`  // llmctl build name, if any
-	Commit          string   `json:"commit,omitempty"` // source commit of the build image
+	Runtime         string   `json:"runtime,omitempty"`    // "native" or "" (docker)
+	PID             int      `json:"pid,omitempty"`        // native runtime process
+	ServerBin       string   `json:"server_bin,omitempty"` // native runtime binary
+	Build           string   `json:"build,omitempty"`      // llmctl build name, if any
+	Commit          string   `json:"commit,omitempty"`     // source commit of the build image
 }
 
 type Registry struct {
@@ -461,9 +481,8 @@ func (r *Registry) Default() *Instance {
 			return &r.Instances[i]
 		}
 	}
-	live := liveContainers()
 	for i := range r.Instances {
-		if live[r.Instances[i].Container] {
+		if instanceRunning(r.Instances[i]) {
 			return &r.Instances[i]
 		}
 	}
@@ -484,14 +503,27 @@ func (r *Registry) Remove(name string) {
 // containers are not started with --rm, so their logs are saved to
 // ~/.llmctl-logs before the container is removed.
 func (r *Registry) CleanDead() {
-	live, err := liveContainersErr()
-	if err != nil {
-		// Docker unreachable: keep the registry rather than forget backends.
-		return
+	// Only ask docker if there are docker instances (macOS may not have it).
+	var live map[string]bool
+	var dockerErr error
+	for _, inst := range r.Instances {
+		if inst.Runtime != runtimeNative {
+			live, dockerErr = liveContainersErr()
+			break
+		}
 	}
 	var alive []Instance
 	for _, inst := range r.Instances {
-		if live[inst.Container] {
+		if inst.Runtime == runtimeNative {
+			if nativeAlive(inst) {
+				alive = append(alive, inst)
+			} else {
+				removeSocketDir(containerName(inst.Name))
+			}
+			continue
+		}
+		if dockerErr != nil || live[inst.Container] {
+			// Docker unreachable: keep the entry rather than forget a backend.
 			alive = append(alive, inst)
 			continue
 		}
@@ -614,6 +646,9 @@ func invalidateLiveContainers() {
 }
 
 func instanceRunning(inst Instance) bool {
+	if inst.Runtime == runtimeNative {
+		return nativeAlive(inst)
+	}
 	return inst.Container != "" && liveContainers()[inst.Container]
 }
 
@@ -656,6 +691,13 @@ func removeContainer(container, logPath string) {
 
 // stopInstance stops and removes an instance's container, keeping its logs.
 func stopInstance(inst Instance) {
+	if inst.Runtime == runtimeNative {
+		if nativeAlive(inst) {
+			stopProcess(inst.PID)
+		}
+		removeSocketDir(containerName(inst.Name))
+		return
+	}
 	if inst.Container == "" {
 		return
 	}
@@ -673,6 +715,9 @@ func socketDir(container string) string {
 
 func removeSocketDir(container string) {
 	_ = os.RemoveAll(socketDir(container))
+	if sock := instanceSocketPath(container); !strings.HasPrefix(sock, socketDir(container)) {
+		_ = os.RemoveAll(filepath.Dir(sock))
+	}
 }
 
 // ensureInternalNetwork creates the egress-less docker network used in
@@ -954,7 +999,7 @@ func dockerRunArgs(spec dockerRunSpec) []string {
 
 // waitForHealth polls the backend's /health until it returns 200, the
 // container exits, or the timeout elapses.
-func waitForHealth(target backendTarget, container string, timeout time.Duration) (healthy bool, exited bool, exitCode int) {
+func waitForHealth(target backendTarget, hasExited func() (bool, int), timeout time.Duration) (healthy bool, exited bool, exitCode int) {
 	deadline := time.Now().Add(timeout)
 	addr := target.URL.String() + "/health"
 	client := target.client(2 * time.Second)
@@ -966,8 +1011,8 @@ func waitForHealth(target backendTarget, container string, timeout time.Duration
 				return true, false, 0
 			}
 		}
-		if i%4 == 0 {
-			if running, code, _ := containerState(container); !running {
+		if i%4 == 0 && hasExited != nil {
+			if done, code := hasExited(); done {
 				return false, true, code
 			}
 		}
@@ -993,6 +1038,274 @@ func printLogTail(path string, maxLines int) {
 	for _, line := range lines[start:] {
 		fmt.Fprintln(os.Stderr, "  "+line)
 	}
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Native runtime — llama-server as a host process (macOS: Metal), confined
+// with the macOS sandbox (sandbox-exec) instead of a container.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const (
+	runtimeDocker = "docker"
+	runtimeNative = "native"
+
+	sandboxExecBin = "/usr/bin/sandbox-exec"
+)
+
+// NativeConfig controls the native runtime.
+type NativeConfig struct {
+	ServerBin  string   `json:"server_bin,omitempty"`  // llama-server binary; default: found in PATH (e.g. Homebrew)
+	Sandbox    *bool    `json:"sandbox,omitempty"`     // confine with sandbox-exec (default true; macOS only)
+	AllowRead  []string `json:"allow_read,omitempty"`  // extra paths under $HOME the sandbox may read
+	AllowWrite []string `json:"allow_write,omitempty"` // extra paths the sandbox may write
+}
+
+func (n NativeConfig) sandbox() bool { return n.Sandbox == nil || *n.Sandbox }
+
+// defaultRuntime is native on macOS (containers there can't use the GPU)
+// and docker everywhere else.
+func defaultRuntime() string {
+	if runtime.GOOS == "darwin" {
+		return runtimeNative
+	}
+	return runtimeDocker
+}
+
+func findServerBin() string {
+	for _, name := range []string{"llama-server", "llama-cpp-server"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// maxSocketPath is below the sun_path limit (104 on macOS, 108 on Linux).
+const maxSocketPath = 100
+
+// instanceSocketPath returns the unix socket path for an instance, falling
+// back to a short per-user /tmp path if the home-based one is too long.
+func instanceSocketPath(container string) string {
+	p := filepath.Join(socketDir(container), "llama.sock")
+	if len(p) <= maxSocketPath {
+		return p
+	}
+	sum := sha256.Sum256([]byte(p))
+	return filepath.Join("/tmp", fmt.Sprintf("llmctl-%d", os.Getuid()), hex.EncodeToString(sum[:])[:12], "llama.sock")
+}
+
+// sandboxSpec describes what a sandboxed llama-server may do.
+type sandboxSpec struct {
+	Binaries      []string // the llama-server path(s) it may exec (symlink + target)
+	Home          string   // reads under $HOME are denied except ReadPaths
+	ReadPaths     []string
+	WritePaths    []string
+	Socket        string // unix socket to listen on (network none)
+	Port          int    // localhost TCP port to listen on (network internal/bridge)
+	AllowOutbound bool   // network bridge: in-process -hf downloads
+}
+
+func sbplString(s string) string {
+	return strconv.Quote(s)
+}
+
+// sandboxProfile renders a macOS sandbox (SBPL) profile. It starts from
+// `allow default` (Metal needs many IOKit/mach services that are impractical
+// to enumerate) and denies what matters for containment: all network except
+// the listening socket, writes outside a few dirs, reads of $HOME outside
+// the model paths, and spawning other programs.
+func sandboxProfile(spec sandboxSpec) string {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w("(version 1)")
+	w(";; generated by llmctl")
+	w("(allow default)")
+
+	w("\n;; network: nothing but the backend's own listening socket")
+	w("(deny network*)")
+	w("(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/syslog\")))")
+	if spec.Socket != "" {
+		w("(allow network-bind network-inbound (local unix-socket (path-literal %s)))", sbplString(spec.Socket))
+	}
+	if spec.Port > 0 {
+		w("(allow network-bind network-inbound (local ip %s))", sbplString(fmt.Sprintf("localhost:%d", spec.Port)))
+	}
+	if spec.AllowOutbound {
+		w("(allow network-outbound)")
+	}
+
+	w("\n;; no other programs")
+	w("(deny process-fork)")
+	w("(deny process-exec)")
+	if len(spec.Binaries) > 0 {
+		var lits []string
+		for _, bin := range spec.Binaries {
+			lits = append(lits, "(literal "+sbplString(bin)+")")
+		}
+		w("(allow process-exec %s)", strings.Join(lits, " "))
+	}
+
+	w("\n;; reads: nothing in $HOME except the model and run paths")
+	if spec.Home != "" {
+		w("(deny file-read* (subpath %s))", sbplString(spec.Home))
+	}
+	for _, p := range spec.ReadPaths {
+		w("(allow file-read* (subpath %s))", sbplString(p))
+	}
+
+	w("\n;; writes: temp dirs, devices and the run/cache paths only")
+	w("(deny file-write*)")
+	w("(allow file-write* (subpath \"/private/var/folders\") (subpath \"/private/tmp\") (subpath \"/dev\"))")
+	for _, p := range spec.WritePaths {
+		w("(allow file-write* (subpath %s))", sbplString(p))
+	}
+	return b.String()
+}
+
+// realPath resolves symlinks (macOS: /tmp -> /private/tmp, /var -> /private/var),
+// which is what the sandbox matches against.
+func realPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	// The path may not exist yet (socket); resolve its directory.
+	if r, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		return filepath.Join(r, filepath.Base(p))
+	}
+	return p
+}
+
+// nativeSandboxSpec builds the sandbox for a backend from the same mount
+// plan the docker runtime uses.
+func nativeSandboxSpec(serverBin string, mounts []containerMount, cfg NativeConfig, sockPath string, port int, outbound bool) sandboxSpec {
+	spec := sandboxSpec{Home: realPath(homeDir()), Port: port, AllowOutbound: outbound}
+	if sockPath != "" {
+		spec.Socket = realPath(sockPath)
+	}
+	seen := map[string]bool{}
+	addBin := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			spec.Binaries = append(spec.Binaries, p)
+		}
+	}
+	addBin(serverBin)
+	addBin(realPath(serverBin))
+	// The binary's own directory (an llmctl build lives under $HOME).
+	spec.ReadPaths = append(spec.ReadPaths, realPath(filepath.Dir(serverBin)))
+	for _, m := range mounts {
+		p := realPath(m.Host)
+		spec.ReadPaths = append(spec.ReadPaths, p)
+		if !m.ReadOnly {
+			spec.WritePaths = append(spec.WritePaths, p)
+		}
+	}
+	for _, p := range cfg.AllowRead {
+		spec.ReadPaths = append(spec.ReadPaths, realPath(expandHome(p)))
+	}
+	for _, p := range cfg.AllowWrite {
+		p = realPath(expandHome(p))
+		spec.ReadPaths = append(spec.ReadPaths, p)
+		spec.WritePaths = append(spec.WritePaths, p)
+	}
+	return spec
+}
+
+// processInfo returns a process's state and command (`ps -o stat=,comm=`,
+// portable between macOS and Linux). A variable so tests can stub it.
+var processInfo = func(pid int) (stat, comm string, err error) {
+	out, err := exec.Command("ps", "-o", "stat=,comm=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return "", "", err
+	}
+	f := strings.Fields(strings.TrimSpace(string(out)))
+	if len(f) < 2 {
+		return "", "", fmt.Errorf("no process %d", pid)
+	}
+	return f[0], strings.Join(f[1:], " "), nil
+}
+
+// nativeAlive reports whether a native instance's process is still its
+// llama-server: alive, not a zombie, and running the expected binary (so a
+// reused PID after a reboot is never mistaken for — or signalled as — ours).
+func nativeAlive(inst Instance) bool {
+	if !isRunning(inst.PID) {
+		return false
+	}
+	stat, comm, err := processInfo(inst.PID)
+	if err != nil {
+		return false
+	}
+	if strings.HasPrefix(stat, "Z") {
+		return false
+	}
+	if inst.ServerBin == "" {
+		return true
+	}
+	want, got := filepath.Base(inst.ServerBin), filepath.Base(comm)
+	// Linux truncates comm to 15 characters.
+	return got == want || (len(got) >= 15 && strings.HasPrefix(want, got))
+}
+
+// nativeProcess is a started native backend.
+type nativeProcess struct {
+	PID    int
+	exitCh chan int
+}
+
+// exited reports whether the process has exited and its exit code.
+func (p *nativeProcess) exited() (bool, int) {
+	select {
+	case code := <-p.exitCh:
+		// Keep the result for later callers.
+		p.exitCh <- code
+		return true, code
+	default:
+		return false, 0
+	}
+}
+
+// startNativeBackend starts llama-server as a detached process (optionally
+// under sandbox-exec) with output going to logPath.
+func startNativeBackend(serverBin string, args, env []string, profile, profilePath, logPath string) (*nativeProcess, error) {
+	name, argv := serverBin, args
+	if profile != "" {
+		if err := os.WriteFile(profilePath, []byte(profile), 0600); err != nil {
+			return nil, fmt.Errorf("writing sandbox profile: %w", err)
+		}
+		name = sandboxExecBin
+		argv = append([]string{"-f", profilePath, serverBin}, args...)
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
+		return nil, err
+	}
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = logFile.Close() }()
+
+	cmd := exec.Command(name, argv...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.Env = append(os.Environ(), env...)
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("starting %s: %w", name, err)
+	}
+	p := &nativeProcess{PID: cmd.Process.Pid, exitCh: make(chan int, 1)}
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		if err != nil {
+			code = -1
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			}
+		}
+		p.exitCh <- code
+	}()
+	return p, nil
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1323,9 +1636,7 @@ func resolveBuildConfig(name string, bc BuildConfig) (resolvedBuild, error) {
 	if bc.Path != "" && bc.Ref != "" {
 		return rb, fmt.Errorf("build %q: ref only applies to repo builds", name)
 	}
-	if rb.Backend == "" {
-		rb.Backend = backendCUDA
-	}
+	rb.Backend = buildBackend(bc)
 	if rb.Target == "" {
 		rb.Target = "llama-server"
 	}
@@ -1333,6 +1644,10 @@ func resolveBuildConfig(name string, bc BuildConfig) (resolvedBuild, error) {
 		rb.Keep = defaultBuildKeep
 	}
 	switch rb.Backend {
+	case backendMetal:
+		if bc.Dockerfile != "" || bc.BaseImage != "" || bc.RuntimeImage != "" || bc.CudaArch != "" {
+			return rb, fmt.Errorf("build %q: metal builds compile natively; dockerfile, base_image, runtime_image and cuda_arch don't apply", name)
+		}
 	case backendCUDA:
 		if rb.BaseImage == "" {
 			rb.BaseImage = defaultCUDABuildImage
@@ -1367,7 +1682,7 @@ func resolveBuildConfig(name string, bc BuildConfig) (resolvedBuild, error) {
 			rb.CudaArch = defaultJetsonCudaArch
 		}
 	default:
-		return rb, fmt.Errorf("build %q: backend must be cuda or jetson, got %q", name, bc.Backend)
+		return rb, fmt.Errorf("build %q: backend must be cuda, jetson or metal, got %q", name, bc.Backend)
 	}
 	return rb, nil
 }
@@ -1521,6 +1836,232 @@ func pruneBuildImages(name string, keep int, verbose bool) {
 	}
 }
 
+// ── Native (metal) builds: compiled on the host, stored as binaries ─────────
+
+const backendMetal = "metal"
+
+// buildBackend returns a build's backend with the platform default applied.
+func buildBackend(bc BuildConfig) string {
+	if b := strings.ToLower(bc.Backend); b != "" {
+		return b
+	}
+	if runtime.GOOS == "darwin" {
+		return backendMetal
+	}
+	return backendCUDA
+}
+
+// buildMeta is stored next to each native build binary.
+type buildMeta struct {
+	Build      string    `json:"build"`
+	Commit     string    `json:"commit"`
+	Ref        string    `json:"ref"`
+	Source     string    `json:"source"`
+	Backend    string    `json:"backend"`
+	UnixSocket bool      `json:"unix_socket"`
+	BuiltAt    time.Time `json:"built_at"`
+}
+
+type buildArtifact struct {
+	Tag    string
+	Dir    string
+	Binary string
+	Meta   buildMeta
+}
+
+// nativeBuildsDir holds a build's binaries: <dir>/<tag>/llama-server plus
+// build.json, and a `latest` symlink to the current tag.
+func nativeBuildsDir(name string) string {
+	return filepath.Join(homeDir(), ".llmctl-builds", strings.TrimPrefix(buildRepo(name), "llmctl/"))
+}
+
+// listNativeBuilds returns a build's binaries and the tag `latest` points to.
+func listNativeBuilds(name string) ([]buildArtifact, string) {
+	dir := nativeBuildsDir(name)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, ""
+	}
+	latest, _ := os.Readlink(filepath.Join(dir, "latest"))
+	if latest != "" {
+		latest = filepath.Base(latest)
+	}
+	var arts []buildArtifact
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == "latest" {
+			continue
+		}
+		d := filepath.Join(dir, e.Name())
+		art := buildArtifact{Tag: e.Name(), Dir: d, Binary: filepath.Join(d, "llama-server")}
+		if _, err := os.Stat(art.Binary); err != nil {
+			continue
+		}
+		if data, err := os.ReadFile(filepath.Join(d, "build.json")); err == nil {
+			_ = json.Unmarshal(data, &art.Meta)
+		}
+		arts = append(arts, art)
+	}
+	return arts, latest
+}
+
+// findBuildBinary returns a native build's binary, optionally pinned to a
+// commit prefix ("" = latest).
+func findBuildBinary(name, commit string) (buildArtifact, error) {
+	arts, latest := listNativeBuilds(name)
+	if commit == "" {
+		commit = latest
+		if commit == "" {
+			return buildArtifact{}, fmt.Errorf("build %q has no binary yet; run `llmctl build %s`", name, name)
+		}
+		for _, a := range arts {
+			if a.Tag == commit {
+				return a, nil
+			}
+		}
+		return buildArtifact{}, fmt.Errorf("build %q: latest points to missing %s; run `llmctl build %s`", name, commit, name)
+	}
+	commit = strings.ToLower(commit)
+	var matches []buildArtifact
+	for _, a := range arts {
+		if strings.HasPrefix(a.Tag, commit) || strings.HasPrefix(commit, a.Tag) {
+			matches = append(matches, a)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return buildArtifact{}, fmt.Errorf("build %q has no binary for commit %s; run `llmctl build %s --ref <full sha>`", name, commit, name)
+	case 1:
+		return matches[0], nil
+	}
+	return buildArtifact{}, fmt.Errorf("commit %s is ambiguous for build %q", commit, name)
+}
+
+// setNativeLatest atomically points a build's `latest` symlink at tag.
+func setNativeLatest(name, tag string) error {
+	dir := nativeBuildsDir(name)
+	tmp := filepath.Join(dir, ".latest.tmp")
+	_ = os.Remove(tmp)
+	if err := os.Symlink(tag, tmp); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, "latest"))
+}
+
+// nativeCmakeArgs returns the configure and build commands for a metal build.
+func nativeCmakeArgs(rb resolvedBuild, srcDir, buildDir string, ninja, ccache bool) (configure, build []string) {
+	configure = []string{"-S", srcDir, "-B", buildDir}
+	if ninja {
+		configure = append(configure, "-G", "Ninja")
+	}
+	configure = append(configure,
+		"-DCMAKE_BUILD_TYPE=Release",
+		"-DGGML_METAL=ON",
+		"-DGGML_METAL_EMBED_LIBRARY=ON", // shaders inside the binary: no files to ship
+		"-DBUILD_SHARED_LIBS=OFF",
+		"-DLLAMA_CURL=OFF",
+		"-DLLAMA_BUILD_TESTS=OFF",
+	)
+	if ccache {
+		configure = append(configure, "-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache")
+	}
+	configure = append(configure, rb.CmakeArgs...)
+	build = []string{"--build", buildDir, "--target", rb.Target, "-j", strconv.Itoa(runtime.NumCPU())}
+	return configure, build
+}
+
+// runCmd runs a build tool with output to the terminal. A variable so tests
+// can stub it.
+var runCmd = func(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// lookPath is exec.LookPath, stubbable in tests.
+var lookPath = exec.LookPath
+
+// buildNative compiles llama-server on the host and stores it as a build
+// artifact. The cmake build dir persists per build, so rebuilds of a moved
+// branch are incremental.
+func buildNative(spec buildImageSpec) error {
+	if _, err := lookPath("cmake"); err != nil {
+		return fmt.Errorf("cmake not found (brew install cmake; Xcode command line tools are needed too)")
+	}
+	_, ninjaErr := lookPath("ninja")
+	_, ccacheErr := lookPath("ccache")
+	buildDir := filepath.Join(homeDir(), ".cache", "llmctl", "build", strings.TrimPrefix(buildRepo(spec.Build.Name), "llmctl/"))
+	if ninjaErr != nil {
+		// Switching generators requires a fresh build dir.
+		if _, err := os.Stat(filepath.Join(buildDir, "build.ninja")); err == nil {
+			_ = os.RemoveAll(buildDir)
+		}
+	}
+	configure, build := nativeCmakeArgs(spec.Build, spec.ContextDir, buildDir, ninjaErr == nil, ccacheErr == nil)
+	if err := runCmd("cmake", configure...); err != nil {
+		return fmt.Errorf("cmake configure failed: %w", err)
+	}
+	if err := runCmd("cmake", build...); err != nil {
+		return fmt.Errorf("cmake build failed: %w", err)
+	}
+
+	out := filepath.Join(buildDir, "bin", spec.Build.Target)
+	data, err := os.ReadFile(out)
+	if err != nil {
+		return fmt.Errorf("build produced no %s: %w", out, err)
+	}
+	dest := filepath.Join(nativeBuildsDir(spec.Build.Name), spec.Tag)
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dest, "llama-server"), data, 0755); err != nil {
+		return err
+	}
+	meta, _ := json.MarshalIndent(buildMeta{
+		Build: spec.Build.Name, Commit: spec.Commit, Ref: spec.Ref, Source: spec.Source,
+		Backend: backendMetal, UnixSocket: spec.UnixSocket, BuiltAt: spec.BuiltAt,
+	}, "", "  ")
+	if err := os.WriteFile(filepath.Join(dest, "build.json"), meta, 0644); err != nil {
+		return err
+	}
+	return setNativeLatest(spec.Build.Name, spec.Tag)
+}
+
+// nativeBuildsInUse returns the tags of a build used by running native instances.
+func nativeBuildsInUse(name string) map[string]bool {
+	inUse := map[string]bool{}
+	dir := nativeBuildsDir(name) + string(filepath.Separator)
+	reg := loadRegistry()
+	for _, inst := range reg.Instances {
+		if inst.Runtime == runtimeNative && strings.HasPrefix(inst.ServerBin, dir) && nativeAlive(inst) {
+			inUse[strings.SplitN(strings.TrimPrefix(inst.ServerBin, dir), string(filepath.Separator), 2)[0]] = true
+		}
+	}
+	return inUse
+}
+
+// nativeAsImages adapts native builds to the image retention logic.
+func nativeAsImages(arts []buildArtifact, latest string) []builtImage {
+	var imgs []builtImage
+	if latest != "" {
+		imgs = append(imgs, builtImage{Ref: "latest", Tag: "latest", ID: latest})
+	}
+	for _, a := range arts {
+		imgs = append(imgs, builtImage{Ref: a.Dir, Tag: a.Tag, ID: a.Tag, Created: a.Meta.BuiltAt})
+	}
+	return imgs
+}
+
+func pruneNativeBuilds(name string, keep int, verbose bool) {
+	arts, latest := listNativeBuilds(name)
+	for _, dir := range imagesToPrune(nativeAsImages(arts, latest), keep, nativeBuildsInUse(name)) {
+		if verbose {
+			fmt.Printf("  Removing old build %s\n", dir)
+		}
+		_ = os.RemoveAll(dir)
+	}
+}
+
 type buildOptions struct {
 	Ref   string // overrides the configured ref
 	Force bool
@@ -1543,14 +2084,43 @@ func runBuild(cfg Config, name string, opts buildOptions) error {
 		return err
 	}
 	repo := buildRepo(name)
+	metal := rb.Backend == backendMetal
+	if metal && runtime.GOOS != "darwin" {
+		return fmt.Errorf("build %q: metal builds need macOS", name)
+	}
 
-	// Rollback: an existing image for a (short) commit just becomes :latest.
-	if bc.Repo != "" && (shortSHARe.MatchString(bc.Ref) || fullSHARe.MatchString(bc.Ref)) {
-		if ref, err := findBuildImage(name, bc.Ref); err == nil && !opts.Force {
-			if _, err := dockerExec("tag", ref, repo+":latest"); err != nil {
+	// built / pointLatest abstract over images (docker) and binaries (metal).
+	built := func(tag string) bool {
+		if metal {
+			_, err := os.Stat(filepath.Join(nativeBuildsDir(name), tag, "llama-server"))
+			return err == nil
+		}
+		_, err := dockerExec("image", "inspect", repo+":"+tag)
+		return err == nil
+	}
+	pointLatest := func(tag string) error {
+		if metal {
+			return setNativeLatest(name, tag)
+		}
+		_, err := dockerExec("tag", repo+":"+tag, repo+":latest")
+		return err
+	}
+
+	// Rollback: an existing build for a (short) commit just becomes latest.
+	if bc.Repo != "" && (shortSHARe.MatchString(bc.Ref) || fullSHARe.MatchString(bc.Ref)) && !opts.Force {
+		tag := ""
+		if metal {
+			if art, err := findBuildBinary(name, bc.Ref); err == nil {
+				tag = art.Tag
+			}
+		} else if ref, err := findBuildImage(name, bc.Ref); err == nil {
+			tag = ref[strings.LastIndex(ref, ":")+1:]
+		}
+		if tag != "" {
+			if err := pointLatest(tag); err != nil {
 				return err
 			}
-			fmt.Printf("✓ %s:latest → %s (already built)\n", repo, ref)
+			fmt.Printf("✓ %s latest → %s (already built)\n", name, tag)
 			return nil
 		}
 	}
@@ -1569,14 +2139,12 @@ func runBuild(cfg Config, name string, opts buildOptions) error {
 			return err
 		}
 		tag = commit[:12]
-		if !opts.Force {
-			if _, err := dockerExec("image", "inspect", repo+":"+tag); err == nil {
-				if _, err := dockerExec("tag", repo+":"+tag, repo+":latest"); err != nil {
-					return err
-				}
-				fmt.Printf("✓ %s is up to date (%s:%s)\n", name, repo, tag)
-				return nil
+		if !opts.Force && built(tag) {
+			if err := pointLatest(tag); err != nil {
+				return err
 			}
+			fmt.Printf("✓ %s is up to date (%s)\n", name, tag)
+			return nil
 		}
 		fmt.Printf("Fetching %s...\n", commit[:12])
 		if commit, err = fetchRemoteSource(srcDir, bc.Repo, ref, commit); err != nil {
@@ -1595,14 +2163,12 @@ func runBuild(cfg Config, name string, opts buildOptions) error {
 		if dirty != "" {
 			tag += "-dirty-" + dirty
 		}
-		if !opts.Force {
-			if _, err := dockerExec("image", "inspect", repo+":"+tag); err == nil {
-				if _, err := dockerExec("tag", repo+":"+tag, repo+":latest"); err != nil {
-					return err
-				}
-				fmt.Printf("✓ %s is up to date (%s:%s)\n", name, repo, tag)
-				return nil
+		if !opts.Force && built(tag) {
+			if err := pointLatest(tag); err != nil {
+				return err
 			}
+			fmt.Printf("✓ %s is up to date (%s)\n", name, tag)
+			return nil
 		}
 		fmt.Printf("Copying %s...\n", path)
 		if err := copyLocalSource(path, srcDir); err != nil {
@@ -1611,7 +2177,9 @@ func runBuild(cfg Config, name string, opts buildOptions) error {
 	}
 
 	dockerfile := rb.Dockerfile
-	if dockerfile == "" {
+	if metal {
+		// no Dockerfile
+	} else if dockerfile == "" {
 		f, err := os.CreateTemp("", "llmctl-*.Dockerfile")
 		if err != nil {
 			return err
@@ -1642,11 +2210,23 @@ func runBuild(cfg Config, name string, opts buildOptions) error {
 		UnixSocket: sourceSupportsUnixSocket(srcDir),
 		BuiltAt:    time.Now(),
 	}
-	fmt.Printf("Building %s:%s (%s, CUDA arch %s, base %s)...\n", repo, tag, rb.Backend, rb.CudaArch, rb.BaseImage)
+	if metal {
+		fmt.Printf("Building %s @ %s (metal, native)...\n", name, tag)
+	} else {
+		fmt.Printf("Building %s:%s (%s, CUDA arch %s, base %s)...\n", repo, tag, rb.Backend, rb.CudaArch, rb.BaseImage)
+	}
 	if !spec.UnixSocket {
 		fmt.Println("  note: this source has no unix-socket support in llama-server; load it with --network internal (or docker_network \"internal\")")
 	}
 	start := time.Now()
+	if metal {
+		if err := buildNative(spec); err != nil {
+			return err
+		}
+		fmt.Printf("✓ Built %s @ %s in %s (%s)\n", name, tag, time.Since(start).Round(time.Second), filepath.Join(nativeBuildsDir(name), tag))
+		pruneNativeBuilds(name, rb.Keep, true)
+		return nil
+	}
 	cmd := exec.Command(dockerBin, dockerBuildArgs(spec)...)
 	cmd.Env = append(os.Environ(), "DOCKER_BUILDKIT=1")
 	cmd.Stdout = os.Stdout
@@ -1704,6 +2284,14 @@ func buildImageInfo(image string) (commit string, unixSocket bool, err error) {
 }
 
 // splitBuildRef splits "name@commit" into its parts.
+// instanceWhere describes where an instance runs, for messages.
+func instanceWhere(inst Instance) string {
+	if inst.Runtime == runtimeNative {
+		return fmt.Sprintf("PID %d", inst.PID)
+	}
+	return "container " + inst.Container
+}
+
 func shortCommit(c string) string {
 	if len(c) > 12 {
 		return c[:12]
@@ -1835,7 +2423,7 @@ func addBuild(cfg *Config, name string, bc BuildConfig) (string, error) {
 
 // resolveBuildSpecOnly validates a build without host probing (nvidia-smi).
 func resolveBuildSpecOnly(name string, bc BuildConfig) (resolvedBuild, error) {
-	if bc.CudaArch == "" {
+	if bc.CudaArch == "" && buildBackend(bc) != backendMetal {
 		bc.CudaArch = "0" // placeholder: arch is detected at build time
 	}
 	return resolveBuildConfig(name, bc)
@@ -1843,8 +2431,19 @@ func resolveBuildSpecOnly(name string, bc BuildConfig) (resolvedBuild, error) {
 
 // removeBuild deletes a build from the config plus its images and source.
 func removeBuild(cfg *Config, name string) error {
-	if _, ok := cfg.Builds[name]; !ok {
+	bc, ok := cfg.Builds[name]
+	if !ok {
 		return fmt.Errorf("no build %q in config", name)
+	}
+	if buildBackend(bc) == backendMetal {
+		if inUse := nativeBuildsInUse(name); len(inUse) > 0 {
+			return fmt.Errorf("build %q is used by a loaded model; unload it first", name)
+		}
+		_ = os.RemoveAll(nativeBuildsDir(name))
+		_ = os.RemoveAll(filepath.Join(homeDir(), ".cache", "llmctl", "build", strings.TrimPrefix(buildRepo(name), "llmctl/")))
+		_ = os.RemoveAll(buildSourceDir(name))
+		delete(cfg.Builds, name)
+		return saveConfig(*cfg)
 	}
 	imgs, _ := listBuildImages(name)
 	inUse := inUseImageIDs()
@@ -2059,12 +2658,24 @@ func cmdBuilds(cfg Config) {
 	for _, name := range names {
 		bc := cfg.Builds[name]
 		source := describeBuildSource(bc)
-		backend := bc.Backend
-		if backend == "" {
-			backend = backendCUDA
-		}
+		backend := buildBackend(bc)
 		latest, built := "-", "never"
-		imgs, _ := listBuildImages(name)
+		var imgs []builtImage
+		if backend == backendMetal {
+			arts, latestTag := listNativeBuilds(name)
+			imgs = nativeAsImages(arts, latestTag)
+			for i := range imgs {
+				if imgs[i].Tag == "latest" {
+					for _, a := range arts {
+						if a.Tag == latestTag {
+							imgs[i].Created = a.Meta.BuiltAt
+						}
+					}
+				}
+			}
+		} else {
+			imgs, _ = listBuildImages(name)
+		}
 		latestID := ""
 		for _, img := range imgs {
 			if img.Tag == "latest" {
@@ -2406,9 +3017,38 @@ func autoswitchStartupTimeout(cfg Config) time.Duration {
 }
 
 // gpuTotalVramMB returns total VRAM of GPU 0 from nvidia-smi, or the config override.
+// appleGPUBudgetMB is how much unified memory macOS lets the GPU wire:
+// iogpu.wired_limit_mb if set, else ~2/3 of RAM (<= 36 GB) or ~3/4 above.
+func appleGPUBudgetMB(memBytes int64, wiredLimitMB int) int {
+	if wiredLimitMB > 0 {
+		return wiredLimitMB
+	}
+	mb := int(memBytes / (1024 * 1024))
+	if mb <= 36*1024 {
+		return mb * 2 / 3
+	}
+	return mb * 3 / 4
+}
+
+func sysctlInt(name string) (int64, error) {
+	out, err := exec.Command("sysctl", "-n", name).Output()
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+}
+
 func gpuTotalVramMB(cfg Config) (int, error) {
 	if cfg.Autoswitch.TotalVramMB > 0 {
 		return cfg.Autoswitch.TotalVramMB, nil
+	}
+	if runtime.GOOS == "darwin" {
+		mem, err := sysctlInt("hw.memsize")
+		if err != nil {
+			return 0, fmt.Errorf("cannot read hw.memsize (%v); set autoswitch.total_vram_mb in config", err)
+		}
+		limit, _ := sysctlInt("iogpu.wired_limit_mb")
+		return appleGPUBudgetMB(mem, int(limit)), nil
 	}
 	out, err := exec.Command("nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits").Output()
 	if err != nil {
@@ -2430,6 +3070,18 @@ func gpuTotalVramMB(cfg Config) (int, error) {
 
 // gpuUsedVramMB returns currently used VRAM on GPU 0 from nvidia-smi.
 func gpuUsedVramMB() (int, error) {
+	if runtime.GOOS == "darwin" {
+		// No per-process GPU accounting for unified memory: sum the
+		// estimates of running backends.
+		reg := loadRegistry()
+		used := 0
+		for _, inst := range reg.Instances {
+			if instanceRunning(inst) {
+				used += inst.EstimatedVramMB
+			}
+		}
+		return used, nil
+	}
 	out, err := exec.Command("nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return 0, fmt.Errorf("cannot read GPU usage (nvidia-smi failed: %v)", err)
@@ -3181,41 +3833,89 @@ func loadInstance(cfg Config, opts loadOptions) (Instance, bool, error) {
 	}
 	container := containerName(spec.InstanceName)
 
-	// A model using an llmctl build runs that build's (local) image.
+	rt := cfg.runtimeMode()
+	native := rt == runtimeNative
+	switch {
+	case rt != runtimeDocker && rt != runtimeNative:
+		return Instance{}, false, fmt.Errorf("runtime must be docker or native, got %q", rt)
+	case native && cfg.Native.sandbox() && runtime.GOOS != "darwin":
+		return Instance{}, false, fmt.Errorf("the native runtime's sandbox needs macOS; on %s use runtime \"docker\" (or set native.sandbox false to run unconfined)", runtime.GOOS)
+	case !native && runtime.GOOS == "darwin" && network != netBridge:
+		return Instance{}, false, fmt.Errorf("with the docker runtime on macOS only network \"bridge\" works (containers run in a VM, so the host can't reach their unix sockets or IPs); use runtime \"native\" for an isolated, GPU-accelerated backend")
+	case native && cfg.Native.sandbox():
+		if _, err := os.Stat(sandboxExecBin); err != nil {
+			return Instance{}, false, fmt.Errorf("%s not found; it is needed to sandbox llama-server (or set native.sandbox false to run unconfined)", sandboxExecBin)
+		}
+	}
+	serverBin := ""
+	if native {
+		serverBin = expandHome(cfg.Native.ServerBin)
+		if serverBin == "" {
+			serverBin = findServerBin()
+		}
+	}
+
+	// A model using an llmctl build runs that build's image (docker) or
+	// binary (native).
 	buildName, buildCommit := "", ""
 	if cfg.Docker.Build != "" {
 		name, pin := splitBuildRef(cfg.Docker.Build)
-		if _, ok := cfg.Builds[name]; !ok {
+		bc, ok := cfg.Builds[name]
+		if !ok {
 			return Instance{}, false, fmt.Errorf("build %q is not configured; add it with `llmctl build <url>` (see `llmctl builds`)", name)
 		}
-		image, err := findBuildImage(name, pin)
-		if err != nil {
-			return Instance{}, false, err
-		}
-		commit, unixSocket, err := buildImageInfo(image)
-		if err != nil {
-			return Instance{}, false, fmt.Errorf("inspecting %s: %w", image, err)
+		isMetal := buildBackend(bc) == backendMetal
+		var commit string
+		var unixSocket bool
+		switch {
+		case native && !isMetal:
+			return Instance{}, false, fmt.Errorf("build %q is a %s (container) build; the native runtime needs a metal build", name, buildBackend(bc))
+		case !native && isMetal:
+			return Instance{}, false, fmt.Errorf("build %q is a metal (native) build; it needs runtime \"native\"", name)
+		case native:
+			art, err := findBuildBinary(name, pin)
+			if err != nil {
+				return Instance{}, false, err
+			}
+			serverBin, commit, unixSocket = art.Binary, art.Meta.Commit, art.Meta.UnixSocket
+		default:
+			image, err := findBuildImage(name, pin)
+			if err != nil {
+				return Instance{}, false, err
+			}
+			commit, unixSocket, err = buildImageInfo(image)
+			if err != nil {
+				return Instance{}, false, fmt.Errorf("inspecting %s: %w", image, err)
+			}
+			cfg.Docker.Image = image
 		}
 		if network == netNone && !unixSocket {
-			return Instance{}, false, fmt.Errorf("build %q (%s) has no unix-socket support in llama-server, so it can't run with docker network \"none\"; load with --network internal or set \"docker_network\": \"internal\" for this model", name, shortCommit(commit))
+			return Instance{}, false, fmt.Errorf("build %q (%s) has no unix-socket support in llama-server, so it can't run with network \"none\"; load with --network internal or set \"docker_network\": \"internal\" for this model", name, shortCommit(commit))
 		}
-		cfg.Docker.Image = image
 		buildName, buildCommit = name, commit
+	}
+	if native && serverBin == "" {
+		return Instance{}, false, fmt.Errorf("llama-server not found in PATH (brew install llama.cpp), or set native.server_bin, or use a metal build (llmctl build <url>)")
 	}
 
 	// Network none: llama-server listens on a unix socket in a per-instance
-	// directory; no TCP port is used.
+	// directory; no TCP port is used. The run dir also holds the sandbox
+	// profile for native backends.
 	backendPort := 0
 	sockPath := ""
+	removeSocketDir(container)
 	if network == netNone {
-		dir := socketDir(container)
-		removeSocketDir(container)
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		sockPath = instanceSocketPath(container)
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0700); err != nil {
 			return Instance{}, false, fmt.Errorf("creating socket dir: %w", err)
 		}
-		sockPath = filepath.Join(dir, "llama.sock")
 	} else {
 		backendPort = reg.NextPort()
+	}
+	if native {
+		if err := os.MkdirAll(socketDir(container), 0700); err != nil {
+			return Instance{}, false, fmt.Errorf("creating run dir: %w", err)
+		}
 	}
 
 	displayName := spec.ModelPath
@@ -3242,6 +3942,8 @@ func loadInstance(cfg Config, opts loadOptions) (Instance, bool, error) {
 	if sockPath != "" {
 		// llama-server binds a unix socket when --host ends in .sock.
 		args = append(args, "--host", sockPath)
+	} else if native {
+		args = append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(backendPort))
 	} else {
 		// Inside the container llama-server must listen on all interfaces;
 		// it is only reachable via 127.0.0.1 (bridge) or the internal network.
@@ -3278,45 +3980,70 @@ func loadInstance(cfg Config, opts loadOptions) (Instance, bool, error) {
 	if sockPath != "" {
 		mounts = append(mounts, containerMount{Host: filepath.Dir(sockPath)})
 	}
-	runArgs := dockerRunArgs(dockerRunSpec{
-		Docker:     cfg.Docker,
-		Container:  container,
-		Instance:   spec.InstanceName,
-		Port:       backendPort,
-		Mounts:     mounts,
-		ServerArgs: args,
-	})
-
-	if buildName == "" {
-		if err := ensureImage(cfg.Docker.Image, opts.Verbose); err != nil {
-			return Instance{}, false, fmt.Errorf("error pulling image %s: %w", cfg.Docker.Image, err)
-		}
-	}
-	if network == netInternal {
-		if err := ensureInternalNetwork(); err != nil {
-			return Instance{}, false, fmt.Errorf("error creating network %s: %w", internalNetwork, err)
-		}
-	}
-	// Clear any leftover container with the same name (e.g. from a crash).
-	_, _ = dockerExec("rm", "-f", container)
-	if _, err := dockerExec(runArgs...); err != nil {
-		_, _ = dockerExec("rm", "-f", container)
-		removeSocketDir(container)
-		return Instance{}, false, fmt.Errorf("error starting container: %w", err)
-	}
-	invalidateLiveContainers()
-
 	addr := ""
-	switch network {
-	case netInternal:
-		ip, err := containerIP(container, internalNetwork)
+	var proc *nativeProcess
+	var hasExited func() (bool, int)
+	if native {
+		env := []string{}
+		if hfCache != "" {
+			env = append(env, "LLAMA_CACHE="+hfCache, "HF_HUB_CACHE="+hfCache)
+		}
+		profile, profilePath := "", filepath.Join(socketDir(container), "sandbox.sb")
+		if cfg.Native.sandbox() {
+			profile = sandboxProfile(nativeSandboxSpec(serverBin, mounts, cfg.Native, sockPath, backendPort, network == netBridge))
+		}
+		p, err := startNativeBackend(serverBin, args, env, profile, profilePath, instanceLogPath(spec.InstanceName))
 		if err != nil {
-			removeContainer(container, instanceLogPath(spec.InstanceName))
+			removeSocketDir(container)
 			return Instance{}, false, err
 		}
-		addr = net.JoinHostPort(ip, strconv.Itoa(backendPort))
-	case netBridge:
-		addr = fmt.Sprintf("127.0.0.1:%d", backendPort)
+		proc, hasExited = p, p.exited
+		if backendPort > 0 {
+			addr = fmt.Sprintf("127.0.0.1:%d", backendPort)
+		}
+	} else {
+		runArgs := dockerRunArgs(dockerRunSpec{
+			Docker:     cfg.Docker,
+			Container:  container,
+			Instance:   spec.InstanceName,
+			Port:       backendPort,
+			Mounts:     mounts,
+			ServerArgs: args,
+		})
+		if buildName == "" {
+			if err := ensureImage(cfg.Docker.Image, opts.Verbose); err != nil {
+				return Instance{}, false, fmt.Errorf("error pulling image %s: %w", cfg.Docker.Image, err)
+			}
+		}
+		if network == netInternal {
+			if err := ensureInternalNetwork(); err != nil {
+				return Instance{}, false, fmt.Errorf("error creating network %s: %w", internalNetwork, err)
+			}
+		}
+		// Clear any leftover container with the same name (e.g. from a crash).
+		_, _ = dockerExec("rm", "-f", container)
+		if _, err := dockerExec(runArgs...); err != nil {
+			_, _ = dockerExec("rm", "-f", container)
+			removeSocketDir(container)
+			return Instance{}, false, fmt.Errorf("error starting container: %w", err)
+		}
+		invalidateLiveContainers()
+
+		switch network {
+		case netInternal:
+			ip, err := containerIP(container, internalNetwork)
+			if err != nil {
+				removeContainer(container, instanceLogPath(spec.InstanceName))
+				return Instance{}, false, err
+			}
+			addr = net.JoinHostPort(ip, strconv.Itoa(backendPort))
+		case netBridge:
+			addr = fmt.Sprintf("127.0.0.1:%d", backendPort)
+		}
+		hasExited = func() (bool, int) {
+			running, code, _ := containerState(container)
+			return !running, code
+		}
 	}
 
 	isDefault := len(reg.Instances) == 0
@@ -3325,8 +4052,6 @@ func loadInstance(cfg Config, opts loadOptions) (Instance, bool, error) {
 		Name:            spec.InstanceName,
 		Model:           spec.ModelPath,
 		Mmproj:          spec.MmprojPath,
-		Container:       container,
-		Image:           cfg.Docker.Image,
 		Build:           buildName,
 		Commit:          buildCommit,
 		Network:         network,
@@ -3341,6 +4066,11 @@ func loadInstance(cfg Config, opts loadOptions) (Instance, bool, error) {
 		EstimatedVramMB: estimatedVramMB,
 		LastUsedAt:      time.Now().UnixNano(),
 	}
+	if native {
+		inst.Runtime, inst.PID, inst.ServerBin = runtimeNative, proc.PID, serverBin
+	} else {
+		inst.Container, inst.Image = container, cfg.Docker.Image
+	}
 	if spec.AliasUsed != "" {
 		inst.Aliases = []string{spec.AliasUsed}
 	}
@@ -3352,15 +4082,26 @@ func loadInstance(cfg Config, opts loadOptions) (Instance, bool, error) {
 		timeout = 60 * time.Second
 	}
 	target := instanceBackend(inst)
-	healthy, exited, exitCode := waitForHealth(target, container, timeout)
+	healthy, exited, exitCode := waitForHealth(target, hasExited, timeout)
+	where := "container " + container
+	if native {
+		where = fmt.Sprintf("PID %d", proc.PID)
+		if cfg.Native.sandbox() {
+			where += ", sandboxed"
+		} else {
+			where += ", NOT sandboxed"
+		}
+	}
 	if healthy {
 		if opts.Verbose {
-			fmt.Printf("✓ '%s' ready (container %s, network %s)\n", spec.InstanceName, container, network)
+			fmt.Printf("✓ '%s' ready (%s, network %s)\n", spec.InstanceName, where, network)
 		}
 	} else {
 		if exited {
 			logPath := instanceLogPath(spec.InstanceName)
-			removeContainer(container, logPath)
+			if !native {
+				removeContainer(container, logPath)
+			}
 			removeSocketDir(container)
 			reg := loadRegistry()
 			reg.Remove(spec.InstanceName)
@@ -3376,8 +4117,8 @@ func loadInstance(cfg Config, opts loadOptions) (Instance, bool, error) {
 			return Instance{}, false, fmt.Errorf("%q exited with code %d before becoming healthy", spec.InstanceName, exitCode)
 		}
 		if opts.Verbose {
-			fmt.Printf("⚠ '%s' started (container %s) but not yet healthy. Check: llmctl logs %s\n",
-				spec.InstanceName, container, spec.InstanceName)
+			fmt.Printf("⚠ '%s' started (%s) but not yet healthy. Check: llmctl logs %s\n",
+				spec.InstanceName, where, spec.InstanceName)
 		}
 		return inst, false, nil
 	}
@@ -3431,7 +4172,7 @@ func unloadInstance(name string, verbose bool) error {
 	}
 
 	if verbose {
-		fmt.Printf("Stopping '%s' (container %s)...\n", inst.Name, inst.Container)
+		fmt.Printf("Stopping '%s' (%s)...\n", inst.Name, instanceWhere(*inst))
 	}
 	stopInstance(*inst)
 	wasDefault := inst.IsDefault
@@ -3465,13 +4206,15 @@ func cmdStopAll() {
 		stopProcess(reg.ProxyPID)
 	}
 	for _, inst := range reg.Instances {
-		if inst.Container != "" {
-			fmt.Printf("Stopping '%s' (container %s)...\n", inst.Name, inst.Container)
+		if inst.Container != "" || inst.Runtime == runtimeNative {
+			fmt.Printf("Stopping '%s' (%s)...\n", inst.Name, instanceWhere(inst))
 			stopInstance(inst)
 		}
 	}
 	// Also remove any llmctl-managed containers the registry lost track of.
-	if out, err := dockerExec("ps", "-a", "--filter", "label="+containerLabel, "--format", "{{.Names}}"); err == nil {
+	if _, err := exec.LookPath(dockerBin); err != nil {
+		// No docker (e.g. macOS with the native runtime).
+	} else if out, err := dockerExec("ps", "-a", "--filter", "label="+containerLabel, "--format", "{{.Names}}"); err == nil {
 		for _, name := range strings.Fields(out) {
 			fmt.Printf("Removing orphan container %s...\n", name)
 			_, _ = dockerExec("stop", "-t", "10", name)
@@ -3596,8 +4339,13 @@ func cmdInfo(name string) {
 		fmt.Println("Default:    ★ yes")
 	}
 	fmt.Printf("Status:     %s\n", status)
-	fmt.Printf("Container:  %s\n", inst.Container)
-	fmt.Printf("Image:      %s\n", inst.Image)
+	if inst.Runtime == runtimeNative {
+		fmt.Printf("Runtime:    native (PID %d)\n", inst.PID)
+		fmt.Printf("Binary:     %s\n", inst.ServerBin)
+	} else {
+		fmt.Printf("Container:  %s\n", inst.Container)
+		fmt.Printf("Image:      %s\n", inst.Image)
+	}
 	if inst.Build != "" {
 		fmt.Printf("Build:      %s @ %s\n", inst.Build, inst.Commit)
 	}
@@ -4107,6 +4855,17 @@ func cmdConfig(cfg Config) {
 	fmt.Println("Configuration:")
 	fmt.Printf("  Config:      %s\n", configPath())
 	fmt.Printf("  Models dir:  %s\n", cfg.ModelsDir)
+	fmt.Printf("  Runtime:     %s\n", cfg.runtimeMode())
+	if cfg.runtimeMode() == runtimeNative {
+		bin := cfg.Native.ServerBin
+		if bin == "" {
+			bin = findServerBin() + " (from PATH)"
+		}
+		fmt.Println("  Native:")
+		fmt.Printf("    server_bin:   %s\n", bin)
+		fmt.Printf("    sandbox:      %t\n", cfg.Native.sandbox())
+		fmt.Printf("    network:      %s\n", cfg.Docker.Network)
+	}
 	fmt.Println("  Docker:")
 	fmt.Printf("    bin:          %s\n", cfg.Docker.Bin)
 	fmt.Printf("    image:        %s\n", cfg.Docker.Image)
@@ -4210,6 +4969,21 @@ func cmdSet(cfg Config, key, value string) {
 	switch key {
 	case "models_dir":
 		cfg.ModelsDir = value
+	case "runtime":
+		if value != runtimeDocker && value != runtimeNative {
+			fmt.Fprintln(os.Stderr, "Error: runtime must be docker or native")
+			os.Exit(1)
+		}
+		cfg.Runtime = value
+	case "native.server_bin":
+		cfg.Native.ServerBin = value
+	case "native.sandbox":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Error: must be true or false")
+			os.Exit(1)
+		}
+		cfg.Native.Sandbox = &v
 	case "docker.bin":
 		cfg.Docker.Bin = value
 	case "docker.image":
@@ -4372,10 +5146,14 @@ Custom llama.cpp builds:
   build rm <name>             Remove a build, its images and fetched source
   build --all                 Build every configured build (skips ones already up to date)
   builds                      List builds, their latest commit and which models use them
-    flags: --ref R  --backend cuda|jetson  --cuda-arch A  --cmake-arg ARG (repeatable)  --dockerfile F
+    flags: --ref R  --backend cuda|jetson|metal  --cuda-arch A  --cmake-arg ARG (repeatable)  --dockerfile F
 
   load <model> --build <name>[@commit]   Run a model with a build (instance "<model>-<name>")
   load <model> --network internal        For builds without unix-socket support
+
+Runtimes (llmctl set runtime docker|native):
+  docker (default on Linux)   Each backend in a hardened container
+  native (default on macOS)   llama-server as a host process (Metal), confined by sandbox-exec
 
 Proxy:
   proxy                       Start the OpenAI-compatible proxy

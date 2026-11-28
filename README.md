@@ -4,7 +4,8 @@ A CLI tool for managing multiple local [llama.cpp](https://github.com/ggerganov/
 
 ## Prerequisites
 
-- **Docker** — every model backend runs `llama-server` in its own container. The user running llmctl must be able to run `docker` (e.g. be in the `docker` group).
+- **Linux: Docker** — every model backend runs `llama-server` in its own container. The user running llmctl must be able to run `docker` (e.g. be in the `docker` group).
+- **macOS: llama-server** — backends run natively with Metal, confined by the macOS sandbox (see [macOS](#macos-native-runtime)). Install llama.cpp with `brew install llama.cpp`, or build any fork with `llmctl build` (needs `cmake` and the Xcode command line tools). Docker is not needed.
 - **GPU support for containers**:
   - NVIDIA desktop/server: [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/) (containers get `--gpus all`)
   - Jetson: the `nvidia` container runtime that ships with JetPack (containers get `--runtime nvidia`), plus a Jetson-compatible llama.cpp image (the official images are not built for Jetson)
@@ -171,6 +172,9 @@ llmctl set ctx_size 4096
 | Key | Default | Description |
 |-----|---------|-------------|
 | `models_dir` | `~/models` | Directory containing `.gguf` files |
+| `runtime` | `native` on macOS, `docker` elsewhere | How backends run: `docker` containers or `native` host processes |
+| `native.server_bin` | `llama-server` from `PATH` | llama-server binary for the native runtime |
+| `native.sandbox` | `true` | Confine native backends with `sandbox-exec` (macOS only) |
 | `docker.image` | `ghcr.io/ggml-org/llama.cpp:server-cuda` | llama.cpp server image |
 | `docker.gpu` | `nvidia` | `nvidia` (`--gpus all`), `jetson` (`--runtime nvidia`) or `none` |
 | `docker.entrypoint` | image default | Override the image entrypoint, e.g. `llama-server` for images without one |
@@ -257,6 +261,25 @@ On **Jetson**, use an L4T-based llama.cpp image built for your JetPack version. 
 }
 ```
 
+### macOS (native runtime)
+
+Docker on macOS runs containers in a Linux VM with no access to the Apple GPU, so on macOS llmctl runs `llama-server` as a regular process (Metal acceleration) and confines it with the built-in macOS sandbox (`sandbox-exec`) instead of a container. This is the default there (`runtime: native`); Linux keeps using Docker.
+
+Each backend gets a generated sandbox profile (`~/.llmctl-run/llmctl-<instance>/sandbox.sb`). It starts from "allow everything" — Metal needs too many system services to list them one by one — and then denies what matters for containment:
+
+- **Network:** everything except the backend's own listening socket. The `docker.network` / `docker_network` / `load --network` modes apply as on Linux: `none` (default) listens on a unix socket, `internal` listens on `127.0.0.1:<port>` with no outbound access, `bridge` additionally allows outbound connections (for in-process `-hf` downloads).
+- **Reads under your home directory:** denied except the models directory, mmproj/`extra_args` files, the run directory and the binary's own directory (an `llmctl build`). Add more with `native.allow_read`.
+- **Writes:** denied except temp directories, `/dev`, the run directory, writable `extra_args` (`--slot-save-path`, `--log-file`) and, in `bridge` mode, the HF cache. Add more with `native.allow_write`.
+- **Programs:** it can't fork or run anything but `llama-server` itself.
+
+Caveats:
+
+- Apple marks `sandbox-exec` as deprecated. It still works and Apple's own tools still use it, but a future macOS may remove it; llmctl then refuses to start native backends rather than run them unconfined.
+- If a llama.cpp version needs something the profile denies, it fails at startup — check `llmctl logs <name>` and `log show --predicate 'sender=="Sandbox"' --last 5m`. `native.sandbox false` turns the sandbox off (llmctl prints `NOT sandboxed` when it does).
+- The docker runtime still works on macOS (`llmctl set runtime docker`), but CPU-only and only with `docker.network bridge`, because the host can't reach a container's unix socket or IP inside the VM.
+
+**Builds on macOS** use the `metal` backend (the default there): `llmctl build <url>` fetches the source like on Linux, then compiles it natively with cmake (`-DGGML_METAL=ON`, Metal shaders embedded, static binary). Binaries are stored as `~/.llmctl-builds/<build>/<commit>/llama-server` with a `latest` symlink; tagging, rollback, `keep` and `load --build` work the same as for images. The cmake build directory is kept per build (`~/.cache/llmctl/build/<build>`), so rebuilding a moved branch is incremental (and uses `ccache`/`ninja` if installed).
+
 ### Custom llama.cpp builds
 
 To run a fork, a branch, a pull request or your own checkout instead of a prebuilt image, build it and load a model with it.
@@ -306,7 +329,7 @@ llmctl builds                   # list builds, latest commit, age, which models 
 |-------|---------|-------------|
 | `repo` / `path` | — | Git URL, or a local git checkout (uncommitted changes included, `.gitignore`d files excluded). Exactly one. |
 | `ref` | `HEAD` | Branch, tag, full commit SHA, or `#<number>` for a GitHub pull request (`refs/pull/N/head`) |
-| `backend` | `cuda` | `cuda` (desktop/server) or `jetson` (L4T; build on the Jetson itself) |
+| `backend` | `metal` on macOS, `cuda` elsewhere | `cuda` (desktop/server), `jetson` (L4T; build on the Jetson itself) or `metal` (macOS, compiled natively — see below) |
 | `cuda_arch` | host GPU (`nvidia-smi`) / `87` on Jetson | `CMAKE_CUDA_ARCHITECTURES`, e.g. `"89"` or `"86;89;120"` |
 | `base_image` | `nvidia/cuda:12.8.1-devel-ubuntu24.04` / L4T JetPack matching `/etc/nv_tegra_release` | Build-stage image |
 | `runtime_image` | `nvidia/cuda:12.8.1-runtime-ubuntu24.04` / same as `base_image` | Runtime-stage image |
@@ -360,7 +383,7 @@ Enable it in `~/.llmctl.json`:
 
 `auto_load` allows the proxy to start a model when a request names it. `auto_unload` allows that running instance to be evicted later for another autoswitch request. Models without `auto_unload` are pinned. `force_auto_load` tells the proxy to start the model even when the memory estimate says it will not fit, which is useful when llama.cpp will offload part of the model to CPU.
 
-By default, llmctl estimates memory as GGUF file size plus a small `ctx_size` overhead. If the estimate is wrong for a model, set `vram_mb` on that model to override it. GPU memory is detected automatically on Linux with `nvidia-smi` and on macOS with `system_profiler`; set `autoswitch.total_vram_mb` when detection is unavailable or you want an explicit capacity.
+By default, llmctl estimates memory as GGUF file size plus a small `ctx_size` overhead. If the estimate is wrong for a model, set `vram_mb` on that model to override it. GPU memory is detected automatically on Linux with `nvidia-smi`. On macOS (unified memory) the capacity is the GPU's wired-memory budget — `iogpu.wired_limit_mb` if you raised it, otherwise about 2/3 of RAM (≤ 36 GB) or 3/4 above — and usage is the sum of the running models' estimates. Set `autoswitch.total_vram_mb` when detection is unavailable or you want an explicit capacity.
 
 You can also set top-level autoswitch values with:
 

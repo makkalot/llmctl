@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -862,7 +864,7 @@ func TestBackendOverUnixSocket(t *testing.T) {
 	if got := backendStatus(inst); got != "healthy" {
 		t.Fatalf("status = %q", got)
 	}
-	if healthy, _, _ := waitForHealth(instanceBackend(inst), "unused", 2*time.Second); !healthy {
+	if healthy, _, _ := waitForHealth(instanceBackend(inst), nil, 2*time.Second); !healthy {
 		t.Fatal("waitForHealth over unix socket failed")
 	}
 
@@ -1473,5 +1475,328 @@ func TestResolveLoadSpecOneOffBuildAndNetwork(t *testing.T) {
 	}
 	if _, err := resolveLoadSpec(cfg, loadOptions{ModelName: "qwen", Network: "host"}); err == nil {
 		t.Fatal("expected invalid network error")
+	}
+}
+
+// ── Native runtime / macOS ──────────────────────────────────────────────────
+
+func TestSandboxProfileNetworkNone(t *testing.T) {
+	p := sandboxProfile(sandboxSpec{
+		Binaries:   []string{"/opt/homebrew/bin/llama-server", "/opt/homebrew/Cellar/llama.cpp/1/bin/llama-server"},
+		Home:       "/Users/me",
+		ReadPaths:  []string{"/Users/me/models"},
+		WritePaths: []string{"/Users/me/.llmctl-run/llmctl-qwen"},
+		Socket:     "/Users/me/.llmctl-run/llmctl-qwen/llama.sock",
+	})
+	for _, want := range []string{
+		"(version 1)",
+		"(deny network*)",
+		`(allow network-bind network-inbound (local unix-socket (path-literal "/Users/me/.llmctl-run/llmctl-qwen/llama.sock")))`,
+		"(deny process-fork)",
+		"(deny process-exec)",
+		`(allow process-exec (literal "/opt/homebrew/bin/llama-server") (literal "/opt/homebrew/Cellar/llama.cpp/1/bin/llama-server"))`,
+		`(deny file-read* (subpath "/Users/me"))`,
+		`(allow file-read* (subpath "/Users/me/models"))`,
+		"(deny file-write*)",
+		`(allow file-write* (subpath "/Users/me/.llmctl-run/llmctl-qwen"))`,
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("profile missing %s\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "(allow network-outbound)") || strings.Contains(p, "local ip") {
+		t.Errorf("network none must not allow outbound or TCP:\n%s", p)
+	}
+	// SBPL: the last matching rule wins, so each allow must come after its deny.
+	if strings.Index(p, `(deny file-read* (subpath "/Users/me"))`) > strings.Index(p, `(allow file-read* (subpath "/Users/me/models"))`) ||
+		strings.Index(p, "(deny file-write*)") > strings.Index(p, `(allow file-write* (subpath "/Users/me/.llmctl-run`) ||
+		strings.Index(p, "(deny network*)") > strings.Index(p, "(allow network-bind") ||
+		strings.Index(p, "(deny process-exec)") > strings.Index(p, "(allow process-exec") {
+		t.Errorf("deny rules must precede their allow exceptions:\n%s", p)
+	}
+}
+
+func TestSandboxProfileTCPModes(t *testing.T) {
+	internal := sandboxProfile(sandboxSpec{Binaries: []string{"/b"}, Port: 9100})
+	if !strings.Contains(internal, `(allow network-bind network-inbound (local ip "localhost:9100"))`) ||
+		strings.Contains(internal, "(allow network-outbound)") {
+		t.Errorf("internal: localhost listen only:\n%s", internal)
+	}
+	bridge := sandboxProfile(sandboxSpec{Binaries: []string{"/b"}, Port: 9100, AllowOutbound: true})
+	if !strings.Contains(bridge, "(allow network-outbound)") {
+		t.Errorf("bridge: outbound expected:\n%s", bridge)
+	}
+	if q := sandboxProfile(sandboxSpec{Binaries: []string{`/we"ird`}}); !strings.Contains(q, `(literal "/we\"ird")`) {
+		t.Errorf("paths must be quoted:\n%s", q)
+	}
+}
+
+func TestNativeSandboxSpecFromMounts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	bin := filepath.Join(home, ".llmctl-builds", "fork", "abc", "llama-server")
+	if err := os.MkdirAll(filepath.Dir(bin), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("x"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, "llama-server-link")
+	if err := os.Symlink(bin, link); err != nil {
+		t.Fatal(err)
+	}
+	mounts := []containerMount{{Host: filepath.Join(home, "models"), ReadOnly: true}, {Host: filepath.Join(home, "run")}}
+	spec := nativeSandboxSpec(link, mounts, NativeConfig{AllowRead: []string{"~/extra"}}, filepath.Join(home, "run", "llama.sock"), 0, false)
+	realBin := realPath(bin)
+	if len(spec.Binaries) != 2 || spec.Binaries[1] != realBin {
+		t.Fatalf("binaries must include the symlink target: %v", spec.Binaries)
+	}
+	has := func(list []string, want string) bool {
+		for _, p := range list {
+			if p == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(spec.ReadPaths, realPath(filepath.Dir(link))) || !has(spec.ReadPaths, realPath(filepath.Join(home, "models"))) || !has(spec.ReadPaths, realPath(home)+"/extra") {
+		t.Fatalf("read paths: %v", spec.ReadPaths)
+	}
+	if has(spec.WritePaths, realPath(filepath.Join(home, "models"))) || !has(spec.WritePaths, realPath(filepath.Join(home, "run"))) {
+		t.Fatalf("write paths: %v", spec.WritePaths)
+	}
+	if spec.Home != realPath(home) || spec.Socket == "" {
+		t.Fatalf("spec: %+v", spec)
+	}
+}
+
+func TestInstanceSocketPathFallsBackWhenTooLong(t *testing.T) {
+	t.Setenv("HOME", "/Users/me")
+	if got := instanceSocketPath("llmctl-qwen"); got != "/Users/me/.llmctl-run/llmctl-qwen/llama.sock" {
+		t.Fatalf("got %q", got)
+	}
+	long := "llmctl-" + strings.Repeat("x", 90)
+	got := instanceSocketPath(long)
+	if len(got) > maxSocketPath || !strings.HasPrefix(got, "/tmp/llmctl-") {
+		t.Fatalf("long path not shortened: %q", got)
+	}
+	if got != instanceSocketPath(long) {
+		t.Fatal("fallback must be stable")
+	}
+}
+
+func TestAppleGPUBudget(t *testing.T) {
+	gb := int64(1024 * 1024 * 1024)
+	if got := appleGPUBudgetMB(36*gb, 0); got != 36*1024*2/3 {
+		t.Fatalf("36GB: %d", got)
+	}
+	if got := appleGPUBudgetMB(128*gb, 0); got != 128*1024*3/4 {
+		t.Fatalf("128GB: %d", got)
+	}
+	if got := appleGPUBudgetMB(128*gb, 120000); got != 120000 {
+		t.Fatalf("wired limit must win: %d", got)
+	}
+}
+
+func TestDefaultRuntimeAndBackendFollowOS(t *testing.T) {
+	wantRT, wantBackend := runtimeDocker, backendCUDA
+	if runtime.GOOS == "darwin" {
+		wantRT, wantBackend = runtimeNative, backendMetal
+	}
+	if got := (Config{}).runtimeMode(); got != wantRT {
+		t.Fatalf("runtime = %q", got)
+	}
+	if got := buildBackend(BuildConfig{}); got != wantBackend {
+		t.Fatalf("backend = %q", got)
+	}
+	if got := (Config{Runtime: runtimeNative}).runtimeMode(); got != runtimeNative {
+		t.Fatalf("explicit runtime = %q", got)
+	}
+}
+
+func TestResolveBuildConfigMetal(t *testing.T) {
+	rb, err := resolveBuildConfig("m", BuildConfig{Repo: "r", Backend: "metal", CmakeArgs: []string{"-DX=1"}})
+	if err != nil || rb.Backend != backendMetal || rb.Target != "llama-server" {
+		t.Fatalf("%+v %v", rb, err)
+	}
+	for _, bad := range []BuildConfig{
+		{Repo: "r", Backend: "metal", CudaArch: "89"},
+		{Repo: "r", Backend: "metal", Dockerfile: "x"},
+		{Repo: "r", Backend: "metal", BaseImage: "x"},
+	} {
+		if _, err := resolveBuildConfig("m", bad); err == nil {
+			t.Errorf("expected error for %+v", bad)
+		}
+	}
+	if _, err := resolveBuildSpecOnly("m", BuildConfig{Repo: "r", Backend: "metal"}); err != nil {
+		t.Fatalf("build add must accept metal without cuda_arch: %v", err)
+	}
+}
+
+func TestNativeCmakeArgs(t *testing.T) {
+	rb := resolvedBuild{Target: "llama-server", CmakeArgs: []string{"-DGGML_METAL_USE_BF16=ON"}}
+	conf, build := nativeCmakeArgs(rb, "/src", "/bld", true, true)
+	joined := strings.Join(conf, " ")
+	for _, want := range []string{"-S /src -B /bld -G Ninja", "-DGGML_METAL=ON", "-DGGML_METAL_EMBED_LIBRARY=ON", "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", "-DGGML_METAL_USE_BF16=ON"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("configure missing %q: %s", want, joined)
+		}
+	}
+	if strings.Join(build[:4], " ") != "--build /bld --target llama-server" {
+		t.Errorf("build = %v", build)
+	}
+	conf, _ = nativeCmakeArgs(rb, "/src", "/bld", false, false)
+	if j := strings.Join(conf, " "); strings.Contains(j, "Ninja") || strings.Contains(j, "ccache") {
+		t.Errorf("no ninja/ccache expected: %s", j)
+	}
+}
+
+// buildNative + findBuildBinary + retention, with cmake stubbed.
+func TestNativeBuildArtifactsAndRetention(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	origRun, origLook := runCmd, lookPath
+	t.Cleanup(func() { runCmd, lookPath = origRun, origLook })
+	lookPath = func(name string) (string, error) {
+		if name == "cmake" {
+			return "/usr/bin/cmake", nil
+		}
+		return "", fmt.Errorf("not found")
+	}
+	var configures [][]string
+	runCmd = func(name string, args ...string) error {
+		if args[0] == "--build" { // fake compile output
+			out := filepath.Join(args[1], "bin", args[3])
+			if err := os.MkdirAll(filepath.Dir(out), 0755); err != nil {
+				return err
+			}
+			return os.WriteFile(out, []byte("bin-"+args[1]), 0755)
+		}
+		configures = append(configures, args)
+		return nil
+	}
+
+	rb := resolvedBuild{Name: "fork", Backend: backendMetal, Target: "llama-server", Keep: 2}
+	for i, tag := range []string{"aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"} {
+		spec := buildImageSpec{Build: rb, ContextDir: "/src", Tag: tag, Commit: tag + "0000", Ref: "main",
+			Source: "r", UnixSocket: i != 1, BuiltAt: time.Date(2026, 11, 20+i, 0, 0, 0, 0, time.UTC)}
+		if err := buildNative(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(configures) != 3 || strings.Contains(strings.Join(configures[0], " "), "Ninja") {
+		t.Fatalf("configure calls: %v", configures)
+	}
+
+	art, err := findBuildBinary("fork", "")
+	if err != nil || art.Tag != "cccccccccccc" || !art.Meta.UnixSocket || art.Meta.Commit != "cccccccccccc0000" {
+		t.Fatalf("latest: %+v %v", art, err)
+	}
+	if info, err := os.Stat(art.Binary); err != nil || info.Mode().Perm()&0100 == 0 {
+		t.Fatalf("binary not executable: %v", err)
+	}
+	if art, err := findBuildBinary("fork", "bbbb"); err != nil || art.Meta.UnixSocket {
+		t.Fatalf("pin: %+v %v", art, err)
+	}
+
+	// Roll back to aaaa, then prune with keep=2: aaaa is latest, cccc newest; bbbb goes.
+	if err := setNativeLatest("fork", "aaaaaaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	pruneNativeBuilds("fork", 1, false)
+	arts, latest := listNativeBuilds("fork")
+	var tags []string
+	for _, a := range arts {
+		tags = append(tags, a.Tag)
+	}
+	sort.Strings(tags)
+	if latest != "aaaaaaaaaaaa" || strings.Join(tags, ",") != "aaaaaaaaaaaa,cccccccccccc" {
+		t.Fatalf("after prune: latest=%q tags=%v", latest, tags)
+	}
+
+	if _, err := findBuildBinary("none", ""); err == nil || !strings.Contains(err.Error(), "llmctl build none") {
+		t.Fatalf("missing build: %v", err)
+	}
+}
+
+func stubProcessInfo(t *testing.T, fn func(pid int) (string, string, error)) {
+	t.Helper()
+	orig := processInfo
+	processInfo = fn
+	t.Cleanup(func() { processInfo = orig })
+}
+
+func TestNativeAliveChecksZombieAndBinary(t *testing.T) {
+	me := os.Getpid()
+	inst := Instance{Runtime: runtimeNative, PID: me, ServerBin: "/opt/homebrew/bin/llama-server"}
+	cases := []struct {
+		stat, comm string
+		want       bool
+	}{
+		{"S", "/opt/homebrew/Cellar/llama.cpp/1/bin/llama-server", true}, // macOS: full path
+		{"Ss", "llama-server", true},                                     // Linux comm
+		{"Z", "llama-server", false},                                     // zombie
+		{"S", "/usr/sbin/sshd", false},                                   // PID reused by another program
+	}
+	for _, c := range cases {
+		stubProcessInfo(t, func(int) (string, string, error) { return c.stat, c.comm, nil })
+		if got := nativeAlive(inst); got != c.want {
+			t.Errorf("stat=%q comm=%q: alive=%t, want %t", c.stat, c.comm, got, c.want)
+		}
+	}
+	long := Instance{Runtime: runtimeNative, PID: me, ServerBin: "/x/llama-server-custom-fork"}
+	stubProcessInfo(t, func(int) (string, string, error) { return "S", "llama-server-cu", nil }) // truncated to 15
+	if !nativeAlive(long) {
+		t.Error("15-char truncated comm should match")
+	}
+	if nativeAlive(Instance{Runtime: runtimeNative, PID: 999999999, ServerBin: "/b"}) {
+		t.Error("missing PID must not be alive")
+	}
+}
+
+func TestCleanDeadNativeWorksWithoutDocker(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	stubProcessInfo(t, func(int) (string, string, error) { return "S", "llama-server", nil })
+	stubDocker(t, func(args ...string) (string, error) { return "", fmt.Errorf("docker: command not found") })
+	reg := Registry{Instances: []Instance{
+		{Name: "alive", Runtime: runtimeNative, PID: os.Getpid()},
+		{Name: "dead", Runtime: runtimeNative, PID: 999999999},
+		{Name: "ctr", Container: "llmctl-ctr"},
+	}}
+	reg.CleanDead()
+	var names []string
+	for _, inst := range reg.Instances {
+		names = append(names, inst.Name)
+	}
+	if strings.Join(names, ",") != "alive,ctr" {
+		t.Fatalf("instances = %v (dead native must go; docker one kept while docker is unreachable)", names)
+	}
+}
+
+func TestCleanDeadSkipsDockerForNativeOnly(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	stubProcessInfo(t, func(int) (string, string, error) { return "S", "llama-server", nil })
+	calls := stubDocker(t, func(args ...string) (string, error) { return "", nil })
+	reg := Registry{Instances: []Instance{{Name: "a", Runtime: runtimeNative, PID: os.Getpid()}}}
+	reg.CleanDead()
+	if len(*calls) != 0 {
+		t.Fatalf("docker must not be called for native-only registries: %v", *calls)
+	}
+}
+
+func TestLoadNativeRequiresSandboxOutsideMacOS(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS has sandbox-exec")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := t.TempDir()
+	writeLocalModel(t, filepath.Join(dir, "qwen.gguf"))
+	cfg := testConfig(dir)
+	cfg.Runtime = runtimeNative
+	cfg.Docker.Network = netNone
+	_, _, err := loadInstance(cfg, loadOptions{ModelName: "qwen"})
+	if err == nil || !strings.Contains(err.Error(), "needs macOS") {
+		t.Fatalf("err = %v", err)
 	}
 }
